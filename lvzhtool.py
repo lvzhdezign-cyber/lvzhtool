@@ -1,11 +1,11 @@
-import json
+import os
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -20,135 +20,155 @@ from PyQt5.QtWidgets import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-OUT_DIR = BASE_DIR / "prepared_wallpapers"
+PACKS_DIR = BASE_DIR / "packs"
 
 
-class AdbWorker(QThread):
+class NuggetRunner(QThread):
     log_signal = pyqtSignal(str)
-    done_signal = pyqtSignal()
+    finished_signal = pyqtSignal(int)
 
-    def __init__(self, mode: str, image_path: str = "", serial: str = ""):
+    def __init__(self, nugget_path: str, pack_path: str, extra_args: list[str]):
         super().__init__()
-        self.mode = mode
-        self.image_path = image_path
-        self.serial = serial
-
-    def _adb(self, args: list[str]) -> tuple[int, str]:
-        adb = shutil.which("adb")
-        if not adb:
-            return 1, "adb не найден в PATH"
-        cmd = [adb]
-        if self.serial:
-            cmd += ["-s", self.serial]
-        cmd += args
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-        out = (res.stdout or res.stderr or "").strip()
-        return res.returncode, out
+        self.nugget_path = nugget_path
+        self.pack_path = pack_path
+        self.extra_args = extra_args
 
     def run(self):
-        if self.mode == "check":
-            code, out = self._adb(["devices", "-l"])
-            self.log_signal.emit(f"[ADB] ({code}) {out or 'пусто'}")
-        elif self.mode == "push":
-            src = Path(self.image_path)
-            if not src.exists():
-                self.log_signal.emit("[ERR] Файл обоев не найден.")
-                self.done_signal.emit()
-                return
-            OUT_DIR.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d_%H%M%S")
-            remote = f"/sdcard/Download/lvzh_wall_{stamp}{src.suffix.lower()}"
-            code, out = self._adb(["push", str(src), remote])
-            if code != 0:
-                self.log_signal.emit(f"[ERR] push не прошёл: {out}")
-            else:
-                self.log_signal.emit(f"[OK] Залито в телефон: {remote}")
-                # Открываем системный экран выбора обоев (дальше подтверждение на телефоне)
-                code2, out2 = self._adb(
-                    ["shell", "am", "start", "-a", "android.intent.action.SET_WALLPAPER"]
-                )
-                self.log_signal.emit(f"[INFO] SET_WALLPAPER ({code2}): {out2 or 'открыто'}")
-                meta = {"file": src.name, "remote": remote, "serial": self.serial}
-                (OUT_DIR / f"last_{stamp}.json").write_text(
-                    json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-                )
-        self.done_signal.emit()
+        target = Path(self.nugget_path)
+        if not target.exists():
+            self.log_signal.emit(f"[ERR] Не найден путь к Nugget: {target}")
+            self.finished_signal.emit(1)
+            return
+
+        if target.suffix.lower() == ".py":
+            cmd = [sys.executable, str(target)]
+        else:
+            cmd = [str(target)]
+
+        if self.pack_path:
+            cmd += ["--pack", self.pack_path]
+        cmd += self.extra_args
+
+        self.log_signal.emit(f"[RUN] {' '.join(cmd)}")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self.log_signal.emit(line.rstrip())
+            code = proc.wait()
+            self.finished_signal.emit(code)
+        except Exception as exc:
+            self.log_signal.emit(f"[ERR] Ошибка запуска: {exc}")
+            self.finished_signal.emit(1)
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("lvzhtool — Android Wallpaper Push")
-        self.resize(760, 460)
+        self.setWindowTitle("lvzhtool — iOS Nugget Wrapper")
+        self.resize(840, 520)
         self.worker = None
 
         root = QWidget()
         lay = QVBoxLayout(root)
 
-        top = QHBoxLayout()
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("Serial устройства (опционально, если 1 телефон)")
-        btn_check = QPushButton("Проверить ADB")
-        btn_check.clicked.connect(self.check_adb)
-        top.addWidget(self.serial_input)
-        top.addWidget(btn_check)
-        lay.addLayout(top)
+        # Путь к Nugget (.exe или main.py / cli.py)
+        row1 = QHBoxLayout()
+        self.nugget_edit = QLineEdit()
+        self.nugget_edit.setPlaceholderText("Путь к Nugget (например tools/nugget/main.py или Nugget.exe)")
+        btn_nugget = QPushButton("Nugget...")
+        btn_nugget.clicked.connect(self.pick_nugget)
+        row1.addWidget(self.nugget_edit)
+        row1.addWidget(btn_nugget)
+        lay.addLayout(row1)
 
-        pick = QHBoxLayout()
-        self.path_input = QLineEdit()
-        self.path_input.setPlaceholderText("Выбери картинку обоев (.png / .jpg)")
-        btn_browse = QPushButton("Файл...")
-        btn_browse.clicked.connect(self.browse_file)
-        btn_push = QPushButton("Отправить обои")
-        btn_push.clicked.connect(self.push_wallpaper)
-        pick.addWidget(self.path_input)
-        pick.addWidget(btn_browse)
-        pick.addWidget(btn_push)
-        lay.addLayout(pick)
+        # Путь к паку обоев/твиков
+        row2 = QHBoxLayout()
+        self.pack_edit = QLineEdit()
+        self.pack_edit.setPlaceholderText("Папка или файл пака (PosterBoard / твики)")
+        btn_pack = QPushButton("Пак...")
+        btn_pack.clicked.connect(self.pick_pack)
+        row2.addWidget(self.pack_edit)
+        row2.addWidget(btn_pack)
+        lay.addLayout(row2)
 
-        note = QLabel(
-            "Пароль экрана по USB не поддерживается. Обои пушатся в /sdcard/Download и открывают выбор обоев."
+        # Кнопки проверок и запуска
+        row3 = QHBoxLayout()
+        btn_check = QPushButton("Проверить USB / pymobiledevice3")
+        btn_check.clicked.connect(self.check_device)
+
+        self.btn_apply = QPushButton("Запустить Nugget")
+        self.btn_apply.clicked.connect(self.run_nugget)
+
+        row3.addWidget(btn_check)
+        row3.addWidget(self.btn_apply)
+        lay.addLayout(row3)
+
+        warn = QLabel(
+            "Важно: обёртка не меняет пароль экрана iOS и не обходит ограничения прошивки. "
+            "Перед запуском сделай полный бэкап."
         )
-        note.setWordWrap(True)
-        lay.addWidget(note)
+        warn.setWordWrap(True)
+        lay.addWidget(warn)
 
-        self.log_box = QTextEdit()
-        self.log_box.setReadOnly(True)
-        lay.addWidget(self.log_box, stretch=1)
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        lay.addWidget(self.console, stretch=1)
 
         self.setCentralWidget(root)
+        PACKS_DIR.mkdir(parents=True, exist_ok=True)
 
-    def log(self, msg: str):
-        self.log_box.append(f"{time.strftime('[%H:%M:%S]')} {msg}")
+    def log(self, text: str):
+        self.console.append(f"{time.strftime('[%H:%M:%S]')} {text}")
 
-    def browse_file(self):
+    def pick_nugget(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Выбрать обои", "", "Images (*.png *.jpg *.jpeg *.webp)"
+            self, "Выбрать Nugget", "", "Executable / Python (*.exe *.py);;All (*)"
         )
         if path:
-            self.path_input.setText(path)
+            self.nugget_edit.setText(path)
 
-    def _run(self, mode: str):
-        if self.worker and self.worker.isRunning():
-            self.log("[WARN] Задача уже идёт.")
+    def pick_pack(self):
+        path = QFileDialog.getExistingDirectory(self, "Выбрать папку пака", str(PACKS_DIR))
+        if path:
+            self.pack_edit.setText(path)
+
+    def check_device(self):
+        exe = shutil.which("pymobiledevice3")
+        if not exe:
+            self.log("[WARN] pymobiledevice3 не найден в PATH. Проверь установку в окружении.")
             return
-        self.worker = AdbWorker(
-            mode=mode,
-            image_path=self.path_input.text().strip(),
-            serial=self.serial_input.text().strip(),
-        )
+        res = subprocess.run([exe, "usbmux", "list"], capture_output=True, text=True, timeout=10)
+        out = (res.stdout or res.stderr or "").strip()
+        self.log(f"[USB] код={res.returncode} | {out or 'устройства не найдены'}")
+
+    def run_nugget(self):
+        if self.worker and self.worker.isRunning():
+            self.log("[WARN] Процесс уже запущен.")
+            return
+        nugget_path = self.nugget_edit.text().strip()
+        pack_path = self.pack_edit.text().strip()
+        # Флаги подставь под конкретную версию CLI нужного релиза Nugget
+        extra_args = []
+        self.btn_apply.setEnabled(False)
+        self.worker = NuggetRunner(nugget_path, pack_path, extra_args)
         self.worker.log_signal.connect(self.log)
-        self.worker.done_signal.connect(lambda: None)
+        self.worker.finished_signal.connect(self._on_done)
         self.worker.start()
 
-    def check_adb(self):
-        self._run("check")
-
-    def push_wallpaper(self):
-        self._run("push")
+    def _on_done(self, code: int):
+        self.btn_apply.setEnabled(True)
+        self.log(f"[DONE] Код завершения: {code}")
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("QT_AUTO_SCREEN_SCALE_FACTOR", "1")
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()
