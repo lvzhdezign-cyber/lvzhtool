@@ -26,8 +26,7 @@ from PyQt5.QtWidgets import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-PACKS_DIR = BASE_DIR / "packs"
-CONFIG_PATH = BASE_DIR / "lvzh_config.json"
+STAGED_DIR = BASE_DIR / "staged_wallpapers"
 
 
 @dataclass
@@ -38,34 +37,38 @@ class DeviceInfo:
     udid: str = ""
 
 
-def make_lvzh_logo(size: int = 52) -> QPixmap:
+def make_lvzh_logo(size: int = 54) -> QPixmap:
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
 
-    # Зимний круг-бейдж
     p.setBrush(QColor("#134E4A"))
     p.setPen(QPen(QColor("#FDE68A"), 2))
     p.drawEllipse(3, 3, size - 6, size - 6)
 
-    # Маленькая снежинка/звезда сверху
     p.setPen(QPen(QColor("#FCA5A5"), 2))
     cx = size // 2
     p.drawLine(cx, 7, cx, 14)
     p.drawLine(cx - 3, 10, cx + 3, 10)
 
-    # Монограмма LVZH
     p.setPen(QColor("#FFFBEB"))
-    f = QFont("Segoe UI", 12, QFont.Black)
-    p.setFont(f)
+    p.setFont(QFont("Segoe UI", 12, QFont.Black))
     p.drawText(pm.rect().adjusted(0, 8, 0, 0), Qt.AlignCenter, "LV")
     p.end()
     return pm
 
 
-def detect_ios_device() -> DeviceInfo:
+def find_pmd3() -> str | None:
     exe = shutil.which("pymobiledevice3")
+    if exe:
+        return exe
+    candidate = Path(sys.executable).resolve().parent / "Scripts" / "pymobiledevice3.exe"
+    return str(candidate) if candidate.exists() else None
+
+
+def detect_ios_device() -> DeviceInfo:
+    exe = find_pmd3()
     if not exe:
         return DeviceInfo(connected=False, model="Нет pymobiledevice3", ios_version="—")
 
@@ -100,70 +103,77 @@ def detect_ios_device() -> DeviceInfo:
         return DeviceInfo()
 
 
-class NuggetRunner(QThread):
+class DeviceWorker(QThread):
     log_signal = pyqtSignal(str)
-    finished_signal = pyqtSignal(int)
+    done_signal = pyqtSignal()
 
-    def __init__(self, nugget_path: str, pack_path: str, extra_args: list[str]):
+    def __init__(self, mode: str, wallpaper_path: str = "", options: dict | None = None):
         super().__init__()
-        self.nugget_path = nugget_path.strip()
-        self.pack_path = pack_path.strip()
-        self.extra_args = extra_args
+        self.mode = mode
+        self.wallpaper_path = wallpaper_path.strip()
+        self.options = options or {}
 
     def run(self):
-        if not self.nugget_path:
-            self.log_signal.emit("[ERR] Сначала выбери файл Nugget.exe или main.py.")
-            self.finished_signal.emit(1)
-            return
+        exe = find_pmd3()
+        STAGED_DIR.mkdir(parents=True, exist_ok=True)
 
-        target = Path(self.nugget_path)
-        if not target.exists() or not target.is_file():
-            self.log_signal.emit(f"[ERR] Некорректный путь к файлу: {target}")
-            self.finished_signal.emit(1)
-            return
-
-        cmd = [sys.executable, str(target)] if target.suffix.lower() == ".py" else [str(target)]
-        if self.pack_path:
-            cmd += ["--pack", self.pack_path]
-        cmd += self.extra_args
-
-        self.log_signal.emit(f"[RUN] {' '.join(cmd)}")
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
+        if self.mode == "stage":
+            src = Path(self.wallpaper_path)
+            if not src.exists() or not src.is_file():
+                self.log_signal.emit("[ERR] Выбери существующий файл обоев.")
+                self.done_signal.emit()
+                return
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            dst = STAGED_DIR / f"wall_{stamp}{src.suffix.lower()}"
+            shutil.copy2(src, dst)
+            manifest = {
+                "timestamp": stamp,
+                "source": str(src),
+                "staged_file": str(dst),
+                "options": self.options,
+            }
+            (STAGED_DIR / f"manifest_{stamp}.json").write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
             )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                self.log_signal.emit(line.rstrip())
-            code = proc.wait()
-            self.finished_signal.emit(code)
-        except PermissionError:
-            self.log_signal.emit("[ERR] WinError 5: нет прав на запуск файла.")
-            self.finished_signal.emit(5)
-        except Exception as exc:
-            self.log_signal.emit(f"[ERR] Ошибка запуска: {exc}")
-            self.finished_signal.emit(1)
+            self.log_signal.emit(f"[OK] Пак подготовлен локально: {dst.name}")
+            self.log_signal.emit("[WARN] Прямая запись обоев в iOS по USB не выполнена (ограничение ОС).")
+
+        elif self.mode == "reboot":
+            if not exe:
+                self.log_signal.emit("[ERR] pymobiledevice3 не найден. Установи: pip install pymobiledevice3")
+                self.done_signal.emit()
+                return
+            self.log_signal.emit("[RUN] Отправка команды перезагрузки iPhone...")
+            res = subprocess.run([exe, "diagnostics", "restart"], capture_output=True, text=True, timeout=20)
+            out = (res.stdout or res.stderr or "").strip()
+            if res.returncode == 0:
+                self.log_signal.emit(f"[OK] Перезагрузка запущена. {out}")
+            else:
+                self.log_signal.emit(f"[ERR] Ребут не прошёл ({res.returncode}): {out}")
+
+        elif self.mode == "info":
+            if not exe:
+                self.log_signal.emit("[ERR] pymobiledevice3 не найден.")
+                self.done_signal.emit()
+                return
+            res = subprocess.run([exe, "lockdown", "info"], capture_output=True, text=True, timeout=15)
+            out = (res.stdout or res.stderr or "").strip()
+            self.log_signal.emit(out if out else f"[INFO] Код {res.returncode}")
+
+        self.done_signal.emit()
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("lvzhtool • Winter Nugget Edition")
-        self.resize(980, 650)
+        self.setWindowTitle("lvzhtool • Winter Direct")
+        self.resize(960, 620)
         self.worker = None
-        self.device = DeviceInfo()
-        PACKS_DIR.mkdir(parents=True, exist_ok=True)
-
-        self._apply_winter_style()
+        self._apply_style()
         self._build_ui()
-        self._load_config()
         self.rescan_device()
 
-    def _apply_winter_style(self):
+    def _apply_style(self):
         self.setStyleSheet("""
             QMainWindow, QWidget {
                 background-color: #0B1618;
@@ -176,17 +186,9 @@ class MainWindow(QMainWindow):
                 border: 1px solid #23464A;
                 border-radius: 12px;
             }
-            QLabel#brandTitle {
-                font-size: 20px;
-                font-weight: 900;
-                color: #FEF3C7;
-            }
-            QLabel#brandSub {
-                font-size: 12px;
-                font-weight: 700;
-                color: #6EE7B7;
-            }
-            QLabel#deviceBadge {
+            QLabel#title { font-size: 20px; font-weight: 900; color: #FEF3C7; }
+            QLabel#sub { font-size: 12px; font-weight: 700; color: #6EE7B7; }
+            QLabel#badge {
                 background-color: #1A3336;
                 border: 1px solid #F59E0B;
                 border-radius: 8px;
@@ -212,33 +214,9 @@ class MainWindow(QMainWindow):
             }
             QPushButton:hover { background-color: #16A34A; }
             QPushButton:disabled { background-color: #27373A; color: #8A9BA0; }
-            QPushButton#secondary {
-                background-color: #1E3A4C;
-                border: 1px solid #3B6E8C;
-            }
-            QPushButton#secondary:hover { background-color: #274C63; }
-            QTabWidget::pane {
-                border: 1px solid #23464A;
-                border-radius: 10px;
-                background-color: #122427;
-            }
-            QTabBar::tab {
-                background-color: #0E1D20;
-                color: #CBD5E1;
-                padding: 9px 16px;
-                font-weight: 800;
-                border-top-left-radius: 8px;
-                border-top-right-radius: 8px;
-                margin-right: 4px;
-            }
-            QTabBar::tab:selected {
-                background-color: #991B1B;
-                color: #FEF3C7;
-            }
-            QCheckBox {
-                font-weight: 700;
-                padding: 4px 0;
-            }
+            QPushButton#danger { background-color: #991B1B; }
+            QPushButton#danger:hover { background-color: #B91C1C; }
+            QPushButton#sec { background-color: #1E3A4C; }
             QTextEdit {
                 background-color: #070E10;
                 border: 1px solid #23464A;
@@ -256,191 +234,131 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
 
-        # Шапка с логотипом и статусом iPhone
         header = QFrame()
         header.setObjectName("header")
         hlay = QHBoxLayout(header)
 
-        logo_lbl = QLabel()
-        logo_lbl.setPixmap(make_lvzh_logo(54))
-        hlay.addWidget(logo_lbl)
+        logo = QLabel()
+        logo.setPixmap(make_lvzh_logo(54))
+        hlay.addWidget(logo)
 
-        title_col = QVBoxLayout()
-        t = QLabel("LVZHTOOL • WINTER EDITION")
-        t.setObjectName("brandTitle")
-        s = QLabel("🎄 Обои PosterBoard • Твики UI • Обёртка над Nugget")
-        s.setObjectName("brandSub")
-        title_col.addWidget(t)
-        title_col.addWidget(s)
-        hlay.addLayout(title_col)
+        tcol = QVBoxLayout()
+        t = QLabel("LVZHTOOL • DIRECT iOS")
+        t.setObjectName("title")
+        s = QLabel("🎄 Без Nugget • Реальный ребут USB • Локальная подготовка паков")
+        s.setObjectName("sub")
+        tcol.addWidget(t)
+        tcol.addWidget(s)
+        hlay.addLayout(tcol)
         hlay.addStretch()
 
-        self.device_badge = QLabel("iPhone: проверка...")
-        self.device_badge.setObjectName("deviceBadge")
-        hlay.addWidget(self.device_badge)
+        self.badge = QLabel("📱 Проверка...")
+        self.badge.setObjectName("badge")
+        hlay.addWidget(self.badge)
 
-        btn_rescan = QPushButton("Обновить USB")
-        btn_rescan.setObjectName("secondary")
-        btn_rescan.clicked.connect(self.rescan_device)
-        hlay.addWidget(btn_rescan)
+        btn_scan = QPushButton("Обновить USB")
+        btn_scan.setObjectName("sec")
+        btn_scan.clicked.connect(self.rescan_device)
+        hlay.addWidget(btn_scan)
         lay.addWidget(header)
 
-        # Пути к Nugget и паку
-        paths = QFrame()
-        paths.setObjectName("card")
-        play = QVBoxLayout(paths)
+        pick_card = QFrame()
+        pick_card.setObjectName("card")
+        play = QHBoxLayout(pick_card)
+        self.wall_edit = QLineEdit()
+        self.wall_edit.setPlaceholderText("Выбери картинку обоев (.png / .jpg) для локального манифеста")
+        btn_file = QPushButton("Файл...")
+        btn_file.setObjectName("sec")
+        btn_file.clicked.connect(self.pick_wallpaper)
+        play.addWidget(self.wall_edit)
+        play.addWidget(btn_file)
+        lay.addWidget(pick_card)
 
-        r1 = QHBoxLayout()
-        self.nugget_edit = QLineEdit()
-        self.nugget_edit.setPlaceholderText("Путь к Nugget.exe или main.py")
-        b1 = QPushButton("Выбрать Nugget")
-        b1.setObjectName("secondary")
-        b1.clicked.connect(self.pick_nugget)
-        r1.addWidget(self.nugget_edit)
-        r1.addWidget(b1)
-        play.addLayout(r1)
-
-        r2 = QHBoxLayout()
-        self.pack_edit = QLineEdit()
-        self.pack_edit.setPlaceholderText("Папка с паком обоев / твиков")
-        b2 = QPushButton("Выбрать пак")
-        b2.setObjectName("secondary")
-        b2.clicked.connect(self.pick_pack)
-        r2.addWidget(self.pack_edit)
-        r2.addWidget(b2)
-        play.addLayout(r2)
-        lay.addWidget(paths)
-
-        # Вкладки
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._tab_nugget_tweaks(), "❄️ Nugget Tweaks")
-        self.tabs.addTab(self._tab_lockscreen_info(), "🔒 Passcode (Info)")
-        self.tabs.addTab(self._tab_console(), "📜 Console")
-        lay.addWidget(self.tabs, stretch=1)
+        self.tabs.addTab(self._tab_actions(), "❄️ Действия")
+        self.tabs.addTab(self._tab_locked(), "🔒 Пароль (блок)")
+        lay.addWidget(self.tabs)
 
-        # Кнопка запуска
-        bottom = QHBoxLayout()
-        self.btn_run = QPushButton("☃️ Запустить выбранный профиль в Nugget")
-        self.btn_run.clicked.connect(self.run_nugget)
-        bottom.addWidget(self.btn_run)
-        lay.addLayout(bottom)
+        btns = QHBoxLayout()
+        btn_info = QPushButton("Прочитать iPhone Info")
+        btn_info.setObjectName("sec")
+        btn_info.clicked.connect(lambda: self._start("info"))
+
+        btn_stage = QPushButton("Подготовить пак локально")
+        btn_stage.clicked.connect(lambda: self._start("stage"))
+
+        btn_reboot = QPushButton("🔄 Перезагрузить iPhone")
+        btn_reboot.setObjectName("danger")
+        btn_reboot.clicked.connect(lambda: self._start("reboot"))
+
+        self.action_btns = [btn_info, btn_stage, btn_reboot]
+        for b in self.action_btns:
+            btns.addWidget(b)
+        lay.addLayout(btns)
+
+        self.console = QTextEdit()
+        self.console.setReadOnly(True)
+        lay.addWidget(self.console, stretch=1)
 
         self.setCentralWidget(root)
 
-    def _tab_nugget_tweaks(self) -> QWidget:
-        w = QWidget()
-        lay = QHBoxLayout(w)
-
-        c1 = QFrame()
-        c1.setObjectName("card")
-        l1 = QVBoxLayout(c1)
-        l1.addWidget(QLabel("<b>PosterBoard & Обои</b>"))
-        self.tweaks = {
-            "posterboard_wallpapers": QCheckBox("Живые / анимированные обои (PosterBoard)"),
-            "dynamic_island": QCheckBox("Dynamic Island UI флаги"),
-            "aod_tweaks": QCheckBox("Always-On Display опции"),
-            "boot_chime": QCheckBox("Boot Chime"),
-            "carrier_text": QCheckBox("Кастомный текст оператора"),
-            "gestalt_flags": QCheckBox("MobileGestalt (только поддерживаемые iOS)"),
-        }
-        for cb in self.tweaks.values():
-            l1.addWidget(cb)
-        l1.addStretch()
-
-        lay.addWidget(c1)
-        return w
-
-    def _tab_lockscreen_info(self) -> QWidget:
+    def _tab_actions(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        card = QFrame()
-        card.setObjectName("card")
-        cl = QVBoxLayout(card)
-        title = QLabel("<b>Кастомный код-пароль экрана</b>")
-        title.setStyleSheet("font-size: 16px; color: #FCA5A5;")
-        cl.addWidget(title)
-        desc = QLabel(
-            "Запись или замена код-пароля iPhone по USB с ПК не поддерживается ни в Nugget, "
-            "ни в lvzhtool — пароль защищён на уровне Secure Enclave."
-        )
-        desc.setWordWrap(True)
-        cl.addWidget(desc)
-        dummy_btn = QPushButton("Заблокировано системой iOS")
-        dummy_btn.setEnabled(False)
-        cl.addWidget(dummy_btn)
-        cl.addStretch()
-        lay.addWidget(card)
+        self.chk_lock = QCheckBox("Отметить в манифесте: Lock Screen")
+        self.chk_home = QCheckBox("Отметить в манифесте: Home Screen")
+        self.chk_reboot_after = QCheckBox("Записать флаг перезагрузки в манифест")
+        for c in (self.chk_lock, self.chk_home, self.chk_reboot_after):
+            lay.addWidget(c)
         return w
 
-    def _tab_console(self) -> QWidget:
+    def _tab_locked(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        self.console = QTextEdit()
-        self.console.setReadOnly(True)
-        lay.addWidget(self.console)
+        lbl = QLabel("Смена код-пароля экрана iPhone по USB заблокирована аппаратно (Secure Enclave).")
+        lbl.setWordWrap(True)
+        btn = QPushButton("Недоступно")
+        btn.setEnabled(False)
+        lay.addWidget(lbl)
+        lay.addWidget(btn)
         return w
 
     def log(self, msg: str):
         self.console.append(f"{time.strftime('[%H:%M:%S]')} {msg}")
 
+    def pick_wallpaper(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Выбрать обои", "", "Images (*.png *.jpg *.jpeg *.webp)")
+        if p:
+            self.wall_edit.setText(p)
+
     def rescan_device(self):
-        self.device = detect_ios_device()
-        if self.device.connected:
-            self.device_badge.setText(f"📱 {self.device.model} • iOS {self.device.ios_version}")
-            self.log(f"[USB] Найден {self.device.model}, iOS {self.device.ios_version}")
+        dev = detect_ios_device()
+        if dev.connected:
+            self.badge.setText(f"📱 {dev.model} • iOS {dev.ios_version}")
+            self.log(f"[USB] Подключён {dev.model}, iOS {dev.ios_version}")
         else:
-            self.device_badge.setText(f"📱 {self.device.model} • iOS {self.device.ios_version}")
-            self.log(f"[USB] {self.device.model}")
+            self.badge.setText(f"📱 {dev.model} • iOS {dev.ios_version}")
+            self.log(f"[USB] {dev.model}")
 
-    def pick_nugget(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Выбрать Nugget", "", "Executables / Python (*.exe *.py)")
-        if p:
-            self.nugget_edit.setText(p)
-            self._save_config()
-
-    def pick_pack(self):
-        p = QFileDialog.getExistingDirectory(self, "Выбрать папку пака", str(PACKS_DIR))
-        if p:
-            self.pack_edit.setText(p)
-            self._save_config()
-
-    def _save_config(self):
-        data = {
-            "nugget": self.nugget_edit.text().strip(),
-            "pack": self.pack_edit.text().strip(),
-        }
-        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    def _load_config(self):
-        if not CONFIG_PATH.exists():
-            return
-        try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            self.nugget_edit.setText(data.get("nugget", ""))
-            self.pack_edit.setText(data.get("pack", ""))
-        except Exception:
-            pass
-
-    def run_nugget(self):
+    def _start(self, mode: str):
         if self.worker and self.worker.isRunning():
-            self.log("[WARN] Процесс уже выполняется.")
+            self.log("[WARN] Команда уже выполняется.")
             return
-        self._save_config()
-        selected = [k for k, cb in self.tweaks.items() if cb.isChecked()]
-        extra_args = []
-        if selected:
-            extra_args += ["--tweaks", ",".join(selected)]
-
-        self.btn_run.setEnabled(False)
-        self.tabs.setCurrentIndex(2)
-        self.worker = NuggetRunner(self.nugget_edit.text(), self.pack_edit.text(), extra_args)
+        for b in self.action_btns:
+            b.setEnabled(False)
+        opts = {
+            "lock_screen": self.chk_lock.isChecked(),
+            "home_screen": self.chk_home.isChecked(),
+            "reboot_flag": self.chk_reboot_after.isChecked(),
+        }
+        self.worker = DeviceWorker(mode, self.wall_edit.text(), opts)
         self.worker.log_signal.connect(self.log)
-        self.worker.finished_signal.connect(self._on_done)
+        self.worker.done_signal.connect(self._on_done)
         self.worker.start()
 
-    def _on_done(self, code: int):
-        self.btn_run.setEnabled(True)
-        self.log(f"[DONE] Код завершения: {code}")
+    def _on_done(self):
+        for b in self.action_btns:
+            b.setEnabled(True)
 
 
 if __name__ == "__main__":
